@@ -1,0 +1,5 @@
+# Preserve an available compatible runtime; do not upgrade unnecessarily.
+# Tested in this repair: PyMuPDF 2.2 / MuPDF 1.28.6, Python 3.12.14.
+pymupdf>=1.24,<3
+# System fallback (not pip): pdftotext + pdfinfo; pdftoppm for previews.
+# OCR is not implemented; tesseract is optional discovery only.
