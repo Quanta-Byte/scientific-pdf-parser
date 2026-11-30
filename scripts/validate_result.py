@@ -53,6 +53,19 @@ def validate(result,case):
         elif isinstance(obj,list):
             for i,v in enumerate(obj):walk(v,path+'[%d]'%i)
     walk(result,'result')
+    # field_evidence: evidence_ids are already resolved by the generic walk;
+    # additionally every source page must be a real page of the document.
+    fe=result.get('field_evidence',{})
+    if fe is None:fe={}
+    if not isinstance(fe,dict):
+        errors.append('field_evidence must be an object')
+    else:
+        for name,ev in fe.items():
+            if not isinstance(ev,dict):
+                errors.append('field_evidence.%s must be an object'%name);continue
+            for sp in ev.get('source_pages',[]):
+                if not isinstance(sp,int) or sp<1 or sp>result.get('num_pages',0):
+                    errors.append('field_evidence.%s: invalid source page %r'%(name,sp))
     return {'ok':not errors,'errors':errors,'notes':notes,'evidence_count':len(ids),'references_checked':refs,'status':result.get('status')}
 
 def main():

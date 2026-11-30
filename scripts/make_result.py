@@ -11,7 +11,14 @@ Honesty rules enforced here:
   * output_contract is read structurally (JSON-Schema properties/required OR
     a [{"name": ..., "type": ...}] list) — never treating "type"/"properties"
     as result fields;
+  * contract types may be single names or union lists (["string","null"]);
+    bool never satisfies number/integer;
   * contract fields map through an exact whitelist (no loose substring);
+  * extra-field wrapper objects {"value":..., "status":..., "evidence_ids":...,
+    "source_pages":..., "note":...} are unwrapped for scalar/array contract
+    fields; evidence and status move to field_evidence/field_status, and a
+    null value is kept only when the contract allows null (otherwise a safe
+    typed empty value with honest unknown bookkeeping);
   * a field that could apply but was not extracted is "unknown", only
     genuinely inapplicable fields are "not_applicable".
 
@@ -187,6 +194,109 @@ def _get_nested(obj, dotted):
     return cur
 
 
+# Type checking shared with validate_result.py: a declared type may be a
+# single name or a list of names (union, including "null"). bool must never
+# satisfy number/integer. Unknown type names do not fail validation.
+_TYPES = {"string": str, "array": list, "object": dict, "integer": int,
+          "number": (int, float), "boolean": bool, "null": type(None)}
+_PRIMITIVE_NAMES = ("string", "number", "integer", "boolean", "array")
+_WRAPPER_KEYS = ("value", "status", "evidence_ids", "source_pages", "note")
+_RESERVED = ("case_id", "status", "engine", "evidence", "pages", "sources",
+             "uncertainty", "change_log", "field_status", "field_evidence",
+             "review_notes")
+
+
+def _expected_names(expected):
+    if isinstance(expected, list):
+        return expected
+    return [expected] if expected else []
+
+
+def _type_ok(value, expected):
+    """True when value satisfies a single type name or a union list."""
+    names = _expected_names(expected)
+    if not names:
+        return True
+    for t in names:
+        if t not in _TYPES:
+            return True  # unknown type name: never fail on the name itself
+        if isinstance(value, _TYPES[t]) and (t not in ("number", "integer")
+                                             or not isinstance(value, bool)):
+            return True
+    return False
+
+
+def _unwrap_extra_wrapper(result, name, value, expected, contract_errors):
+    """Unwrap an extra-field wrapper object for scalar/array contract fields.
+
+    Returns True when the wrapper was consumed. evidence_ids/source_pages/
+    status/note move into field_evidence[name] and field_status[name]; a
+    non-null value matching the declared type is unwrapped into result[name];
+    a null value keeps None only when the contract allows null, otherwise a
+    safe typed empty value is written with honest unknown bookkeeping.
+    """
+    names = _expected_names(expected)
+    prim = [t for t in names if t in _PRIMITIVE_NAMES]
+    if not prim or not (isinstance(value, dict) and "value" in value):
+        return False
+    x = value.get("value")
+    status = value.get("status")
+    note = value.get("note")
+    ids = value.get("evidence_ids")
+    pages = value.get("source_pages")
+    if not isinstance(ids, list):
+        ids = []
+    if not isinstance(pages, list):
+        pages = []
+    field_evidence = result.setdefault("field_evidence", {})
+    entry = {"evidence_ids": list(ids), "source_pages": list(pages)}
+    if note is not None:
+        entry["note"] = str(note)
+    field_evidence[name] = entry
+    reported_status = status if isinstance(status, str) else None
+    if x is not None and _type_ok(x, names):
+        result[name] = x
+        result["field_status"][name] = {
+            "status": reported_status or ("needs_review" if note else "extracted"),
+            "reason": str(note) if note else "",
+            "unwrapped_extra_field": True,
+        }
+    elif x is None and "null" in names:
+        result[name] = None
+        result["field_status"][name] = {
+            "status": reported_status or "unknown",
+            "reason": str(note) if note else "null reported; contract allows null",
+            "unwrapped_extra_field": True,
+        }
+    elif x is None:
+        fallback = "" if "string" in names else [] if "array" in names else None
+        result[name] = fallback
+        entry["null_reported"] = True
+        result["field_status"][name] = {
+            "status": "unknown",
+            "reason": "extra field reported null; safe empty %s keeps the declared type"
+                      % type(fallback).__name__,
+            "unwrapped_extra_field": True,
+        }
+        result["uncertainty"].append(
+            "contract field '%s' reported null by extra fields; recorded as empty %s with field_status=unknown"
+            % (name, type(fallback).__name__))
+    else:
+        # Non-null value whose type does not match the contract: keep the
+        # wrapper visible and flag it; the generic type check reports the
+        # mismatch once.
+        result["field_status"][name] = {
+            "status": "unknown",
+            "reason": "extra field value type %s does not match declared %s"
+                      % (type(x).__name__, expected),
+            "unwrapped_extra_field": True,
+        }
+        result["uncertainty"].append(
+            "contract field '%s': extra field value type %s does not match %s"
+            % (name, type(x).__name__, expected))
+    return True
+
+
 def _collect_evidence_ids(obj):
     ids = set()
     if isinstance(obj, dict):
@@ -230,12 +340,14 @@ def build_result(parser, case, extra_fields=None, extra_load_error=None):
         "algorithms": parser.get("algorithms", []) if isinstance(parser, dict) else [],
         "capabilities": parser.get("capabilities", {}),
         "field_status": {},
+        "field_evidence": {},
         "formulas": parser.get("formulas", []) if isinstance(parser, dict) else [],
         "metadata": parser.get("metadata") if isinstance(parser, dict) else None,
         "references": parser.get("references", []) if isinstance(parser, dict) else [],
         "footnotes": parser.get("footnotes", []) if isinstance(parser, dict) else [],
         "pages": parser.get("pages", []) if isinstance(parser, dict) else [],
         "evidence": parser.get("evidence", []) if isinstance(parser, dict) else [],
+        "review_notes": list(parser.get("review_notes", []) or []) if isinstance(parser, dict) else [],
         "uncertainty": list(warnings) + load_errors,
         "sources": {
             "pdf": pdf_path or parser.get("pdf_path") or parser.get("pdf"),
@@ -247,11 +359,29 @@ def build_result(parser, case, extra_fields=None, extra_load_error=None):
     }
 
     evidence_ids = {e.get("block_id") for e in result["evidence"] if isinstance(e, dict)}
+    contract = _find_output_contract(case)
+    properties = contract.get("properties", {}) if isinstance(contract, dict) else {}
+    # Declared type per contract field, from JSON-Schema properties or a
+    # [{"name": ..., "type": ...}] list form; drives extra-field unwrapping
+    # and the final type check.
+    spec_by_name = {}
+    if isinstance(properties, dict):
+        for k, v in properties.items():
+            if isinstance(v, dict) and "type" in v:
+                spec_by_name[k] = v
+    elif isinstance(contract, list):
+        for item in contract:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name") or item.get("field")
+            if isinstance(name, str) and "type" in item:
+                spec_by_name[name] = item
+    contract_errors = []
 
     # merge optional extra fields (case-specific QA/extraction results)
     if isinstance(extra_fields, dict):
         for k, v in extra_fields.items():
-            if k.startswith("__") or k in ("case_id", "status", "engine", "evidence", "pages", "sources", "uncertainty", "change_log", "field_status"):
+            if k.startswith("__") or k in _RESERVED:
                 continue
             result[k] = v
             refs = _collect_evidence_ids(v)
@@ -259,8 +389,10 @@ def build_result(parser, case, extra_fields=None, extra_load_error=None):
             if missing:
                 result["uncertainty"].append(
                     f"extra field '{k}' cites evidence_ids not in evidence: {missing[:8]}")
+            spec = spec_by_name.get(k, {})
+            expected = spec.get("type") if isinstance(spec, dict) else None
+            _unwrap_extra_wrapper(result, k, v, expected, contract_errors)
 
-    contract = _find_output_contract(case)
     for name in _contract_field_names(contract):
         if name in result:
             continue
@@ -275,27 +407,32 @@ def build_result(parser, case, extra_fields=None, extra_load_error=None):
             }
 
     # Validate every declared type and every source reference, not just presence.
-    contract_errors = []
-    properties = contract.get("properties", {}) if isinstance(contract, dict) else {}
-    types = {"string": str, "array": list, "object": dict, "integer": int,
-             "number": (int, float), "boolean": bool}
     for name in _contract_field_names(contract):
-        spec = properties.get(name, {})
+        spec = spec_by_name.get(name, {})
         expected = spec.get("type") if isinstance(spec, dict) else None
-        if expected in types and not isinstance(result.get(name), types[expected]):
-            original = result.get(name)
-            result["field_status"][name] = {"status": "unknown", "reason": "not recovered as declared type", "expected_type": expected}
-            # Preserve the schema while exposing missingness in field_status.
-            if expected == "string" and original is None:
-                result[name] = ""
-                result["uncertainty"].append("contract field '%s' missing; empty string with field_status=unknown" % name)
+        value = result.get(name)
+        if name in result.get("field_status", {}) and \
+                result["field_status"][name].get("unwrapped_extra_field"):
+            # The extra-field unwrapper already validated the value or
+            # recorded an honest unknown status; nothing further to do here.
+            continue
+        if _type_ok(value, expected):
+            if isinstance(value, dict) and value.get("status") in ("unknown", "not_applicable", "needs_review", "partial"):
+                result["field_status"][name] = {"status": value["status"], "reason": value.get("note", "")}
             else:
-                contract_errors.append("field '%s': expected %s, got %s" % (name, expected, type(original).__name__))
-        elif isinstance(result.get(name), dict) and result[name].get("status") in ("unknown", "not_applicable", "needs_review", "partial"):
-            result["field_status"][name] = {"status": result[name]["status"], "reason": result[name].get("note", "")}
+                meta_status = (parser.get("metadata") or {}).get("field_status", {}).get(name)
+                result["field_status"][name] = {"status": meta_status or "extracted"}
+            continue
+        names = _expected_names(expected)
+        result["field_status"][name] = {"status": "unknown", "reason": "not recovered as declared type", "expected_type": expected}
+        if "string" in names and value is None and "null" not in names:
+            result[name] = ""
+            result["uncertainty"].append("contract field '%s' missing; empty string with field_status=unknown" % name)
+        elif isinstance(value, dict) and value.get("status") in ("unknown", "not_applicable", "needs_review", "partial"):
+            # Structured missingness placeholder: keep the object, record its honesty.
+            result["field_status"][name] = {"status": value["status"], "reason": value.get("note", "")}
         else:
-            meta_status = (parser.get("metadata") or {}).get("field_status", {}).get(name)
-            result["field_status"][name] = {"status": meta_status or "extracted"}
+            contract_errors.append("field '%s': expected %s, got %s" % (name, expected, type(value).__name__))
     missing_ids = sorted(_collect_evidence_ids({k:v for k,v in result.items() if k != "evidence"}) - evidence_ids)
     if missing_ids:
         contract_errors.append("unresolved evidence_ids: %s" % missing_ids[:12])
